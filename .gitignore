@@ -1,0 +1,15 @@
+# Executable files in the root
+/server
+/worker
+/client
+
+# Object files and debug
+*.o
+*.out
+*.log
+core
+
+# System and IDE files
+.DS_Store
+.vscode/
+.idea/
