@@ -5,3 +5,55 @@
 * U2410080 Fayzullaev Mardon - Protocol and client (Best proger in the world)
 * U2410093 Irgasheva Laylo   - Operations and report 
 * U2410100 Jabbarov Iskander - Worker and limits
+
+
+# Wire Protocol Specification (One-Page Contract)
+
+## 1. Transport & Framing
+- Transport: TCP between Client-Server and Worker-Server (workers initiate connection to server).
+- Framing: Every message is a single ASCII line ending with `\n` (LF), read in a byte-by-byte or buffered loop until `\n`.
+- Exception: The server's successful response to `FETCH` starts with a header line `OK <byte_length>\n` followed immediately by `<byte_length>` raw bytes of captured output (up to 65536 bytes / 64 KiB) with no trailing delimiter added.
+- If a peer closes the connection (EOF) before sending `\n` (or before all `<byte_length>` bytes of a payload arrive), the message is discarded as a broken frame.
+
+## 2. Client <-> Server Messages
+
+### 2.1 SUBMIT
+- Request:  `CLIENT SUBMIT <timeout_sec> <priority> <command_string>\n`
+  - `<timeout_sec>`: integer >= 1
+  - `<priority>`: integer 0..9 (default 0)
+  - `<command_string>`: raw shell command (everything after the space following `<priority>` up to `\n`)
+- Response: `ID <job_id>\n` (e.g., `ID T12-1\n`) -> Client prints `<job_id>` to stdout, exits 0.
+
+### 2.2 STATUS
+- Request:  `CLIENT STATUS <job_id>\n`
+- Response:
+  - `STATE <job_id> QUEUED\n`                  -> Client prints `<job_id> QUEUED`, exits 0.
+  - `STATE <job_id> RUNNING\n`                 -> Client prints `<job_id> RUNNING`, exits 0.
+  - `STATE <job_id> DONE <exit_code>\n`        -> Client prints `<job_id> DONE <exit_code>`, exits 0.
+  - `STATE <job_id> KILLED TIMEOUT\n`          -> Client prints `<job_id> KILLED TIMEOUT`, exits 0.
+  - `STATE <job_id> KILLED SIGNAL <sig_num>\n` -> Client prints `<job_id> KILLED SIGNAL <sig_num>`, exits 0.
+  - `STATE <job_id> CANCELLED\n`               -> Client prints `<job_id> CANCELLED`, exits 0.
+  - `ERR <job_id> UNKNOWN\n`                   -> Client prints `<job_id> UNKNOWN` to stdout, exits 2.
+
+### 2.3 CANCEL
+- Request:  `CLIENT CANCEL <job_id>\n`
+- Response:
+  - `OK <job_id> CANCELLED\n`          -> Client prints `<job_id> CANCELLED` to stdout, exits 0.
+  - `ERR <job_id> ALREADY FINISHED\n`  -> Client prints `<job_id> ALREADY FINISHED` to stdout, exits 1.
+  - `ERR <job_id> UNKNOWN\n`           -> Client prints `<job_id> UNKNOWN` to stdout, exits 2.
+
+### 2.4 FETCH
+- Request:  `CLIENT FETCH <job_id>\n`
+- Response:
+  - `OK <byte_length>\n<raw_bytes>`    -> Client writes `<raw_bytes>` to stdout byte-for-byte, exits 0.
+  - `ERR <job_id> NOT FINISHED\n`      -> Client prints `<job_id> NOT FINISHED` to stderr (nothing on stdout), exits 1.
+  - `ERR <job_id> UNKNOWN\n`           -> Client prints `<job_id> UNKNOWN` to stdout, exits 2.
+
+## 3. Worker <-> Server Messages (for Worker & Scheduler owners)
+- Worker Handshake (on connect): `WORKER HELLO <K>\n`
+- Server Dispatch Job:           `JOB RUN <job_id> <timeout_sec> <command_string>\n`
+- Server Cancel Running Job:     `JOB CANCEL <job_id>\n`
+- Worker Report Completion:
+  - Header: `WORKER REPORT <job_id> <status_string> <output_byte_length>\n`
+    (where `<status_string>` is `DONE:<code>`, `KILLED:TIMEOUT`, `KILLED:SIGNAL:<sig>`, or `CANCELLED`)
+  - Body:   `<output_byte_length>` raw bytes of captured stdout+stderr.
