@@ -2,7 +2,7 @@
 make
 
 # 2. Проверка Issue #3 (2b): ошибка подключения при выключенном сервере
-./client 127.0.0.1 5000 status T12-1
+./client 127.0.0.1 5000 status T9-1
 echo "Exit code: $?"
 # Ожидается в stderr: client: cannot connect to 127.0.0.1:5000
 # Ожидается Exit code: 3
@@ -10,17 +10,17 @@ echo "Exit code: $?"
 # 3. Запуск сервера и проверка Issue #2 (2a) и Issue #4 (2c)
 ./server 5000 &
 ./client 127.0.0.1 5000 submit "echo hello" 10
-# Выведет: T12-1 (Exit code: 0)
+# Выведет: T9-1 (Exit code: 0)
 
-./client 127.0.0.1 5000 status T12-1
-# Выведет: T12-1 DONE 0 (Exit code: 0)
+./client 127.0.0.1 5000 status T9-1
+# Выведет: T9-1 DONE 0 (Exit code: 0)
 
-./client 127.0.0.1 5000 fetch T12-1
+./client 127.0.0.1 5000 fetch T9-1
 # Выведет: hello (Exit code: 0)
 
-./client 127.0.0.1 5000 status T12-99999
+./client 127.0.0.1 5000 status T9-99999
 echo "Exit code: $?"
-# Выведет: T12-99999 UNKNOWN
+# Выведет: T9-99999 UNKNOWN
 # Ожидается Exit code: 2
 
 # 4. Проверка Issue #5 (2d): обрыв клиента на полуслове без '\n'
