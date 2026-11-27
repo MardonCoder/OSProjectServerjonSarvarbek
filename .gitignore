@@ -3,6 +3,10 @@
 /worker
 /client
 
+# The server's journal and job outputs (Details 2: not in the repository)
+jobs.log
+/out/
+
 # Object files and debug
 *.o
 *.out
