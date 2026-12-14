@@ -31,7 +31,9 @@ CC=$($C submit "echo c" 10)
 sleep 1
 check "before the crash"     "$($C status "$B") | $($C status "$CC")" "$B RUNNING | $CC QUEUED"
 
-kill -9 $S; kill -TERM $W 2>/dev/null
+kill -9 "$S"
+# The worker may already have exited after losing its server connection.
+kill -TERM "$W" 2>/dev/null || true
 wait $S $W 2>/dev/null || true
 unset S W
 ./server "$P" > $LOG.server2 2>&1 & S=$!
