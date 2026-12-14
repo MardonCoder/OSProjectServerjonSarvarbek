@@ -21,14 +21,14 @@
 #include <sys/wait.h>
 #include "protocol.h"
 
-#define MAX_K 64
+enum { ACTIVE, STOPPING, PAUSED };
 
 /* Why WE killed a job. waitpid() only says "killed by signal 9"; it cannot tell
    a timeout from a cancel from a kill by somebody else, so the worker remembers. */
 enum { WHY_NONE, WHY_TIMEOUT, WHY_CANCEL };
 
 struct job {
-    int used;                       /* this slot holds a running job */
+    int used, mode;
     char id[64];
     pid_t pid;                      /* the job's shell; also its process group id */
     int out_fd;                     /* read end of the output pipe, -1 once closed */
@@ -38,7 +38,7 @@ struct job {
     char out[MAX_OUTPUT_LEN];       /* first 64 KiB of stdout+stderr; the rest is dropped */
 };
 
-static struct job jobs[MAX_K];      /* K slots: at most K jobs at once */
+static struct job jobs[MAX_RESIDENT];
 static int K = 1;
 static int server_fd = -1;
 static volatile sig_atomic_t stop = 0;
@@ -81,15 +81,22 @@ static void drain(struct job *j) {
     }
 }
 
+static int active_count(void) {
+    int count = 0;
+    for (int i = 0; i < MAX_RESIDENT; i++)
+        if (jobs[i].used && jobs[i].mode != PAUSED) count++;
+    return count;
+}
+
 /* The only function that calls fork(). */
 static void run_job(const char *id, int timeout, const char *cmd) {
     struct job *j = NULL;
-    for (int i = 0; i < K && j == NULL; i++)
+    for (int i = 0; i < MAX_RESIDENT && j == NULL; i++)
         if (!jobs[i].used) j = &jobs[i];
 
     int p[2];
     pid_t pid = -1;
-    if (j != NULL && pipe2(p, O_CLOEXEC) == 0) {   /* CLOEXEC: other jobs never inherit this pipe */
+    if (j != NULL && active_count() < K && pipe2(p, O_CLOEXEC) == 0) {   /* CLOEXEC: other jobs never inherit this pipe */
         pid = fork();
         if (pid < 0) { close(p[0]); close(p[1]); }
     }
@@ -117,6 +124,7 @@ static void run_job(const char *id, int timeout, const char *cmd) {
     close(p[1]);                    /* parent keeps only the read end, or EOF would never come */
     fcntl(p[0], F_SETFL, O_NONBLOCK);
     j->used = 1;
+    j->mode = ACTIVE;
     snprintf(j->id, sizeof j->id, "%s", id);
     j->pid = pid;
     j->out_fd = p[0];
@@ -149,13 +157,27 @@ static void finish(struct job *j, int st) {
 static void reap(void) {
     int st;
     pid_t pid;
-    while ((pid = waitpid(-1, &st, WNOHANG)) > 0)
-        for (int i = 0; i < K; i++)
-            if (jobs[i].used && jobs[i].pid == pid) finish(&jobs[i], st);
+    while ((pid = waitpid(-1, &st, WNOHANG | WUNTRACED)) > 0)
+        for (int i = 0; i < MAX_RESIDENT; i++) {
+            struct job *j = &jobs[i];
+            if (!j->used || j->pid != pid) continue;
+            if (WIFSTOPPED(st)) {
+                /* Only release the slot after the shell actually stopped. */
+                if (j->mode == STOPPING) {
+                    j->mode = PAUSED;
+                    char msg[96];
+                    int n = snprintf(msg, sizeof msg, "WORKER PAUSED %s\n", j->id);
+                    if (proto_write_all(server_fd, msg, n) < 0) stop = 1;
+                }
+            } else {
+                finish(j, st);
+            }
+            break;
+        }
 }
 
 static void cancel_job(const char *id) {
-    for (int i = 0; i < K; i++)
+    for (int i = 0; i < MAX_RESIDENT; i++)
         if (jobs[i].used && strcmp(jobs[i].id, id) == 0) {
             if (jobs[i].why == WHY_NONE) jobs[i].why = WHY_CANCEL;
             kill(-jobs[i].pid, SIGKILL);        /* minus: the whole process group */
@@ -165,11 +187,29 @@ static void cancel_job(const char *id) {
     /* not running here: it already finished and its report is on the way */
 }
 
+/* The deadline stays on the wall clock, including time spent stopped. */
+static void control_job(const char *id, int pause_job) {
+    for (int i = 0; i < MAX_RESIDENT; i++) {
+        struct job *j = &jobs[i];
+        if (!j->used || strcmp(j->id, id) != 0 || j->why != WHY_NONE) continue;
+        if (pause_job && j->mode == ACTIVE) {
+            if (kill(-j->pid, SIGSTOP) == 0) j->mode = STOPPING;
+        } else if (!pause_job && j->mode == PAUSED && active_count() < K) {
+            if (kill(-j->pid, SIGCONT) == 0) j->mode = ACTIVE;
+        }
+        return;
+    }
+}
+
 static void handle_line(char *line) {
     char id[64];
     int timeout, off = 0;
     if (sscanf(line, "JOB RUN %63s %d %n", id, &timeout, &off) == 2 && off > 0)
         run_job(id, timeout, line + off);       /* the command is the rest of the line */
+    else if (sscanf(line, "JOB PAUSE %63s", id) == 1)
+        control_job(id, 1);
+    else if (sscanf(line, "JOB RESUME %63s", id) == 1)
+        control_job(id, 0);
     else if (sscanf(line, "JOB CANCEL %63s", id) == 1)
         cancel_job(id);
     else
@@ -206,12 +246,12 @@ int main(int argc, char **argv) {
     printf("worker: connected to %s:%s, K=%d\n", argv[1], argv[2], K);
 
     while (!stop) {
-        struct pollfd pfd[MAX_K + 1];
-        struct job *who[MAX_K + 1];
+        struct pollfd pfd[MAX_RESIDENT + 1];
+        struct job *who[MAX_RESIDENT + 1];
         int nfd = 0;
         pfd[nfd] = (struct pollfd){ .fd = server_fd, .events = POLLIN };
         who[nfd++] = NULL;
-        for (int i = 0; i < K; i++)
+        for (int i = 0; i < MAX_RESIDENT; i++)
             if (jobs[i].used && jobs[i].out_fd >= 0) {
                 pfd[nfd] = (struct pollfd){ .fd = jobs[i].out_fd, .events = POLLIN };
                 who[nfd++] = &jobs[i];
@@ -221,7 +261,7 @@ int main(int argc, char **argv) {
         if (r < 0 && errno != EINTR) { perror("worker: poll"); break; }
         if (r > 0) {
             if (pfd[0].revents) {
-                char line[MAX_LINE_LEN];
+                char line[MAX_LINE_LEN + 64];
                 if (proto_read_line(server_fd, line, sizeof line) < 0) {
                     printf("worker: lost the server connection\n");
                     break;
@@ -233,7 +273,7 @@ int main(int argc, char **argv) {
         }
 
         long long now = now_ms();
-        for (int i = 0; i < K; i++)
+        for (int i = 0; i < MAX_RESIDENT; i++)
             if (jobs[i].used && jobs[i].why == WHY_NONE && now >= jobs[i].deadline) {
                 jobs[i].why = WHY_TIMEOUT;      /* remember why, before the kill */
                 kill(-jobs[i].pid, SIGKILL);    /* sh -c "sleep 100" is two processes: kill both */
@@ -245,7 +285,7 @@ int main(int argc, char **argv) {
     /* SIGTERM, Ctrl-C or no server: kill every job, reap it, report it, exit.
        The reports are best effort: a server that does not read must not keep us here. */
     fcntl(server_fd, F_SETFL, O_NONBLOCK);
-    for (int i = 0; i < K; i++)
+    for (int i = 0; i < MAX_RESIDENT; i++)
         if (jobs[i].used) {
             int st;
             kill(-jobs[i].pid, SIGKILL);

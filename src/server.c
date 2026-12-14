@@ -14,6 +14,7 @@
  * The output of job T9-7 is kept in the file out/T9-7.
  */
 #include <pthread.h>
+#include <time.h>
 #include <signal.h>
 #include <stdint.h>
 #include <sys/stat.h>
@@ -24,17 +25,28 @@
 #define MAX_JOBS    10000   /* shortcut: fixed table, T9-1..T9-10000 in total; grow it if a team needs more */
 #define MAX_WORKERS 32
 
+enum { READY, ACTIVE, STOPPING, PAUSED };
+static long long ticket;
+
+static long long now_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000LL + t.tv_nsec / 1000000;
+}
+
 struct job {                /* jobs[i] is job T9-(i+1) */
     char state[32];         /* QUEUED, RUNNING, DONE 3, KILLED TIMEOUT, KILLED SIGNAL 9, CANCELLED */
     int timeout, priority;
     char *cmd;
+    int level, mode;
+    long long ticket, until, since;
     int worker;             /* index in workers[] while a worker holds the job, else -1 */
 };
 
 struct worker {
     int fd;
     int k;                  /* its K; 0 = this entry is free */
-    int busy;               /* jobs sent to it and not reported yet; free slots = k - busy */
+    int busy, resident;     /* resident includes stopped jobs */
 };
 
 static struct job jobs[MAX_JOBS];
@@ -59,6 +71,7 @@ static void apply(const char *line) {
     if (sscanf(line, "SUBMIT " TEAM_NUMBER "-%d %d %d %n", &n, &timeout, &prio, &off) == 3 && off > 0
         && n == njobs + 1 && n <= MAX_JOBS) {
         struct job *j = &jobs[njobs++];
+        j->ticket = ++ticket;
         j->timeout = timeout;
         j->priority = prio;
         j->cmd = strdup(line + off);
@@ -86,6 +99,11 @@ static void set_state(struct job *j, const char *state) {
     char line[64];
     snprintf(line, sizeof line, "STATE %s-%d %s", TEAM_NUMBER, job_num(j), state);
     record(line);
+    if (strcmp(state, "QUEUED") == 0) {
+        j->mode = READY;
+        j->level = 0;
+        j->ticket = ++ticket;
+    }
 }
 
 static int finished(const struct job *j) {
@@ -114,29 +132,95 @@ static void save_output(const struct job *j, const char *out, size_t len) {
 
 /* ---- Scheduler ---- */
 
-/* The policy: FIFO, the QUEUED job with the smallest id. A job given back by a dead
-   worker keeps its id, so it runs before newer jobs. */
-static struct job *pick_next(void) {
-    for (int i = 0; i < njobs; i++)
-        if (strcmp(jobs[i].state, "QUEUED") == 0) return &jobs[i];
+/* Three logical FIFO queues. A ticket is a position at the tail.
+   Paused jobs can only be picked by the worker that owns their PID. */
+static const int quantum[] = {3250, 6500, 13000};
+
+static struct job *pick_next(int w) {
+    struct job *best = NULL;
+    for (int i = 0; i < njobs; i++) {
+        struct job *j = &jobs[i];
+        if (j->mode == PAUSED && j->worker == w && !finished(j)) {
+            /* eligible here */
+        } else if (strcmp(j->state, "QUEUED") != 0 || workers[w].resident >= MAX_RESIDENT) {
+            continue;
+        }
+        if (!best || j->level < best->level ||
+            (j->level == best->level && j->ticket < best->ticket))
+            best = j;
+    }
+    return best;
+}
+
+static void send_job(int w, const char *line) {
+    if (proto_write_all(workers[w].fd, line, strlen(line)) < 0)
+        shutdown(workers[w].fd, SHUT_RDWR);  /* wake the disconnect handler */
+}
+
+/* Called under lock. A stopped job resumes without another fork or journal entry. */
+static void dispatch(void) {
+    for (int w = 0; w < MAX_WORKERS; w++)
+        while (workers[w].busy < workers[w].k) {
+            struct job *j = pick_next(w);
+            if (!j) break;
+            char line[MAX_LINE_LEN + 64];
+            int resume = j->mode == PAUSED;
+            if (resume) {
+                snprintf(line, sizeof line, "JOB RESUME %s-%d\n", TEAM_NUMBER, job_num(j));
+            } else {
+                snprintf(line, sizeof line, "JOB RUN %s-%d %d %s\n", TEAM_NUMBER, job_num(j), j->timeout, j->cmd);
+                set_state(j, "RUNNING");
+                j->worker = w;
+                workers[w].resident++;
+            }
+            j->mode = ACTIVE;
+            j->until = now_ms() + quantum[j->level];
+            workers[w].busy++;
+            send_job(w, line);
+            printf("server: %s %s-%d worker=%d Q%d slice=%dms\n",
+                   resume ? "resume" : "run", TEAM_NUMBER, job_num(j), w, j->level, quantum[j->level]);
+        }
+}
+
+/* The timer must run even when no client sends a request. */
+static void *scheduler(void *unused) {
+    (void)unused;
+    for (;;) {
+        usleep(50000);
+        pthread_mutex_lock(&lock);
+        long long now = now_ms();
+        for (int i = 0; i < njobs; i++) {
+            struct job *j = &jobs[i];
+            if (j->worker < 0 || finished(j)) continue;
+            if (j->mode == PAUSED && now - j->since >= 15000 && j->level > 0) {
+                j->level = 0;    /* keep the old ticket to beat later arrivals */
+                printf("server: boost %s-%d Q0\n", TEAM_NUMBER, job_num(j));
+            }
+            if (j->mode != ACTIVE || now < j->until) continue;
+            if (j->level < 2) j->level++;
+            if (!pick_next(j->worker)) {
+                j->until = now + quantum[j->level];  /* no competition */
+                continue;
+            }
+            char line[96];
+            snprintf(line, sizeof line, "JOB PAUSE %s-%d\n", TEAM_NUMBER, job_num(j));
+            j->mode = STOPPING;
+            send_job(j->worker, line);
+        }
+        pthread_mutex_unlock(&lock);
+    }
     return NULL;
 }
 
-/* Fill every free worker slot. Call with the lock held. */
-static void dispatch(void) {
-    for (int w = 0; w < MAX_WORKERS; w++)
-        while (workers[w].k > 0 && workers[w].busy < workers[w].k) {
-            struct job *j = pick_next();
-            if (j == NULL) return;
-            char line[MAX_LINE_LEN + 64];
-            int n = snprintf(line, sizeof line, "JOB RUN %s-%d %d %s\n", TEAM_NUMBER, job_num(j), j->timeout, j->cmd);
-            set_state(j, "RUNNING");
-            j->worker = w;
-            workers[w].busy++;
-            /* a failed write needs nothing here: the worker's thread sees the dead socket and requeues */
-            proto_write_all(workers[w].fd, line, (size_t)n);
-            printf("server: job sent %s-%d to worker %d\n", TEAM_NUMBER, job_num(j), w);
-        }
+static void paused(int w, const char *id) {
+    struct job *j = find_job(id);
+    if (!j || j->worker != w || j->mode != STOPPING) return;
+    j->mode = PAUSED;
+    j->ticket = ++ticket;
+    j->since = now_ms();
+    workers[w].busy--;
+    printf("server: paused %s worker=%d -> Q%d\n", id, w, j->level);
+    dispatch();
 }
 
 /* ---- Workers ---- */
@@ -158,9 +242,15 @@ static void serve_worker(int fd, int k) {
     /* Read reports until read() gives EOF or an error, or a frame is cut: the worker is gone. */
     char line[MAX_LINE_LEN], id[64], status[32];
     size_t len;
-    while (proto_read_line(fd, line, sizeof line) >= 0
-           && sscanf(line, "WORKER REPORT %63s %31s %zu", id, status, &len) == 3
-           && len <= MAX_OUTPUT_LEN) {
+    while (proto_read_line(fd, line, sizeof line) >= 0) {
+        if (sscanf(line, "WORKER PAUSED %63s", id) == 1) {
+            pthread_mutex_lock(&lock);
+            paused(w, id);
+            pthread_mutex_unlock(&lock);
+            continue;
+        }
+        if (sscanf(line, "WORKER REPORT %63s %31s %zu", id, status, &len) != 3 ||
+            len > MAX_OUTPUT_LEN) break;
         char *out = malloc(len + 1);
         if (out == NULL || proto_read_exact(fd, out, len) < 0) {   /* body cut off */
             free(out);
@@ -173,7 +263,8 @@ static void serve_worker(int fd, int k) {
         struct job *j = find_job(id);
         if (j != NULL && j->worker == w) {
             j->worker = -1;
-            workers[w].busy--;                      /* the slot is free again */
+            if (j->mode != PAUSED) workers[w].busy--;
+            workers[w].resident--;
             save_output(j, out, len);               /* the output file first, then the journal line */
             if (!finished(j)) set_state(j, status); /* a job cancelled meanwhile stays CANCELLED */
             printf("server: job finished %s %s\n", id, j->state);
@@ -234,7 +325,7 @@ static void serve_client(int fd, const char *line) {
             set_state(j, "CANCELLED");              /* on the disk before anyone hears of it */
             if (j->worker >= 0) {   /* running: only its worker can kill it; the slot frees when the report comes */
                 n = snprintf(head, sizeof head, "JOB CANCEL %s-%d\n", TEAM_NUMBER, job_num(j));
-                proto_write_all(workers[j->worker].fd, head, (size_t)n);
+                send_job(j->worker, head);
             }
             printf("server: job cancelled %s\n", id);
             n = snprintf(head, sizeof head, "OK %s CANCELLED\n", id);
@@ -265,7 +356,7 @@ static void *serve(void *arg) {
     int r = proto_read_line(fd, line, sizeof line);
     if (r == -2)
         fprintf(stderr, "server: client died mid-request, dropping frame\n");
-    if (r >= 0 && sscanf(line, "WORKER HELLO %d", &k) == 1 && k >= 1) {
+    if (r >= 0 && sscanf(line, "WORKER HELLO %d", &k) == 1 && k >= 1 && k <= MAX_K) {
         serve_worker(fd, k);
     } else if (r >= 0) {
         printf("server: client connected\n");
@@ -321,6 +412,9 @@ int main(int argc, char **argv) {
     printf("server: listening on port %d\n", port);
     printf("server: jobs.log replayed, %d job(s), %d back to QUEUED\n", njobs, back);
 
+    pthread_t timer;
+    if (pthread_create(&timer, NULL, scheduler, NULL) != 0) return 1;
+    pthread_detach(timer);
     for (;;) {
         /* accept() directly, not net.h's server_accept(): one failed accept must not end the server */
         int c = accept(listen_fd, NULL, NULL);
