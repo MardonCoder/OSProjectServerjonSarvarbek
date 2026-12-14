@@ -17,6 +17,7 @@
 #include <time.h>
 #include <signal.h>
 #include <stdint.h>
+#include <limits.h>
 #include <sys/stat.h>
 #include "protocol.h"
 #include "journal.h"
@@ -64,23 +65,76 @@ static int journal_fd = -1;
 
 static int job_num(const struct job *j) { return (int)(j - jobs) + 1; }
 
+/* Read one decimal number and its separator. Check the range before
+   converting to int, so a damaged record cannot wrap to a valid id. */
+static int read_number(const char **p, int min, int max, char sep, int *out) {
+    char *end;
+    if (**p < '0' || **p > '9') return 0;
+    errno = 0;
+    long n = strtol(*p, &end, 10);
+    if (errno == ERANGE || n < min || n > max || *end != sep ||
+        (end - *p > 1 && **p == '0')) return 0;
+    *out = (int)n;
+    *p = sep ? end + 1 : end;
+    return 1;
+}
+
+/* Only the five public states belong in the table. */
+static int valid_state(const char *state) {
+    int n;
+    if (!strcmp(state, "QUEUED") || !strcmp(state, "RUNNING") ||
+        !strcmp(state, "CANCELLED") || !strcmp(state, "KILLED TIMEOUT"))
+        return 1;
+    if (!strncmp(state, "DONE ", 5)) {
+        state += 5;
+        return read_number(&state, 0, 255, '\0', &n);
+    }
+    if (!strncmp(state, "KILLED SIGNAL ", 14)) {
+        state += 14;
+        return read_number(&state, 1, NSIG - 1, '\0', &n);
+    }
+    return 0;
+}
+
 /* Change the table as one journal line says. It never writes to the journal, so the replay
    at start can call it alone. A line it does not understand is skipped. */
-static void apply(const char *line) {
-    int n, timeout, prio, off = 0;
-    if (sscanf(line, "SUBMIT " TEAM_NUMBER "-%d %d %d %n", &n, &timeout, &prio, &off) == 3 && off > 0
-        && n == njobs + 1 && n <= MAX_JOBS) {
+static int apply(const char *line) {
+    int n, timeout, prio;
+    const char *p = line;
+    if (!strncmp(p, "SUBMIT " TEAM_NUMBER "-", sizeof("SUBMIT " TEAM_NUMBER "-") - 1)) {
+        p += sizeof("SUBMIT " TEAM_NUMBER "-") - 1;
+        if (!read_number(&p, 1, MAX_JOBS, ' ', &n) || n != njobs + 1 ||
+            !read_number(&p, 1, INT_MAX, ' ', &timeout) ||
+            !read_number(&p, 0, 9, ' ', &prio)) return 0;
         struct job *j = &jobs[njobs++];
         j->ticket = ++ticket;
         j->timeout = timeout;
         j->priority = prio;
-        j->cmd = strdup(line + off);
+        j->cmd = strdup(p);
+        if (!j->cmd) { perror("server: strdup"); exit(1); }
         j->worker = -1;
         snprintf(j->state, sizeof j->state, "QUEUED");
-    } else if (sscanf(line, "STATE " TEAM_NUMBER "-%d %n", &n, &off) == 1 && off > 0 && line[off] != '\0'
-               && n >= 1 && n <= njobs) {
-        snprintf(jobs[n - 1].state, sizeof jobs[n - 1].state, "%s", line + off);
+        return 1;
     }
+    if (!strncmp(p, "STATE " TEAM_NUMBER "-", sizeof("STATE " TEAM_NUMBER "-") - 1)) {
+        p += sizeof("STATE " TEAM_NUMBER "-") - 1;
+        if (!read_number(&p, 1, njobs, ' ', &n) || !valid_state(p)) return 0;
+        struct job *j = &jobs[n - 1];
+        /* A finished job never changes state again. */
+        if (!strcmp(j->state, "QUEUED")) {
+            if (strcmp(p, "RUNNING") && strcmp(p, "CANCELLED")) return 0;
+        } else if (strcmp(j->state, "RUNNING") || !strcmp(p, "RUNNING")) {
+            return 0;
+        }
+        snprintf(j->state, sizeof j->state, "%s", p);
+        if (!strcmp(p, "QUEUED")) {
+            j->mode = READY;
+            j->level = 0;
+            j->ticket = ++ticket;
+        }
+        return 1;
+    }
+    return 0;
 }
 
 /* Every change goes through here: first the line into jobs.log (journal_append returns only
@@ -92,18 +146,16 @@ static void record(const char *line) {
         fprintf(stderr, "server: cannot write jobs.log, stopping\n");
         exit(1);
     }
-    apply(line);
+    if (!apply(line)) {
+        fprintf(stderr, "server: invalid journal update\n");
+        exit(1);
+    }
 }
 
 static void set_state(struct job *j, const char *state) {
     char line[64];
     snprintf(line, sizeof line, "STATE %s-%d %s", TEAM_NUMBER, job_num(j), state);
     record(line);
-    if (strcmp(state, "QUEUED") == 0) {
-        j->mode = READY;
-        j->level = 0;
-        j->ticket = ++ticket;
-    }
 }
 
 static int finished(const struct job *j) {
@@ -113,9 +165,9 @@ static int finished(const struct job *j) {
 /* "T9-7" -> &jobs[6]; NULL for an id this server never issued */
 static struct job *find_job(const char *id) {
     int n;
-    char extra;
-    if (sscanf(id, TEAM_NUMBER "-%d%c", &n, &extra) == 1 && n >= 1 && n <= njobs)
-        return &jobs[n - 1];
+    if (strncmp(id, TEAM_NUMBER "-", sizeof(TEAM_NUMBER "-") - 1)) return NULL;
+    id += sizeof(TEAM_NUMBER "-") - 1;
+    if (read_number(&id, 1, njobs, '\0', &n)) return &jobs[n - 1];
     return NULL;
 }
 
@@ -259,6 +311,11 @@ static void serve_worker(int fd, int k) {
         for (char *c = status; *c; c++)
             if (*c == ':') *c = ' ';                /* DONE:3 -> DONE 3, the way status prints it */
 
+        if (!valid_state(status) || !strcmp(status, "QUEUED") || !strcmp(status, "RUNNING")) {
+            free(out);
+            break;
+        }
+
         pthread_mutex_lock(&lock);
         struct job *j = find_job(id);
         if (j != NULL && j->worker == w) {
@@ -299,13 +356,20 @@ static void serve_client(int fd, const char *line) {
     char verb[16], id[64], head[MAX_LINE_LEN];
     char *body = NULL;
     size_t blen = 0;
-    int timeout, prio, off = 0, n = 0;
+    int timeout, prio, n = 0;
 
     pthread_mutex_lock(&lock);
-    if (sscanf(line, "CLIENT SUBMIT %d %d %n", &timeout, &prio, &off) == 2 && off > 0) {
+    if (!strncmp(line, "CLIENT SUBMIT ", 14)) {
+        const char *cmd = line + 14;
+        if (!read_number(&cmd, 1, INT_MAX, ' ', &timeout) ||
+            !read_number(&cmd, 0, 9, ' ', &prio)) {
+            fprintf(stderr, "server: invalid submit\n");
+            pthread_mutex_unlock(&lock);
+            return;
+        }
         char rec[MAX_LINE_LEN + 64];
-        int len = snprintf(rec, sizeof rec, "SUBMIT %s-%d %d %d %s", TEAM_NUMBER, njobs + 1, timeout, prio, line + off);
-        if (njobs == MAX_JOBS || len > JOURNAL_LINE - 1) {   /* journal_append would refuse it */
+        int len = snprintf(rec, sizeof rec, "SUBMIT %s-%d %d %d %s", TEAM_NUMBER, njobs + 1, timeout, prio, cmd);
+        if (njobs == MAX_JOBS || len < 0 || len > JOURNAL_LINE - 1) {   /* journal_append would refuse it */
             fprintf(stderr, "server: job refused (table full or command too long)\n");
         } else {
             record(rec);                            /* on the disk before the id is sent */
@@ -393,10 +457,24 @@ int main(int argc, char **argv) {
         return 1;
     }
     int rd = journal_read_open("jobs.log");
-    if (rd >= 0) {
+    if (rd < 0) { perror("server: replay"); return 1; }
+    {
         char line[JOURNAL_LINE];
-        while (journal_next(rd, line, sizeof line) == 1)
-            apply(line);                    /* apply alone: the replay must not write the lines again */
+        off_t before = 0;
+        while (journal_next(rd, line, sizeof line) == 1) {
+            off_t after = lseek(rd, 0, SEEK_CUR);
+            if (after < 0) { perror("server: replay"); return 1; }
+            /* journal_next cuts long lines. Reject these and lines containing NUL. */
+            if (after - before != (off_t)strlen(line) + 1 || !apply(line))
+                fprintf(stderr, "server: skipping invalid journal record\n");
+            before = after;
+        }
+        /* journal_next returns zero on both EOF and a failed read. */
+        struct stat info;
+        if (fstat(rd, &info) < 0 || lseek(rd, 0, SEEK_CUR) != info.st_size) {
+            fprintf(stderr, "server: incomplete journal read\n");
+            return 1;
+        }
         journal_read_close(rd);
     }
     int back = 0;                           /* RUNNING on a worker of the dead server: run again from the start */
