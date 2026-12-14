@@ -171,15 +171,29 @@ static struct job *find_job(const char *id) {
     return NULL;
 }
 
+/* fsync the directory as well as the file: the new file name must reach the disk. */
+static int sync_dir(const char *path) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    int result = fsync(fd);
+    if (close(fd) < 0) return -1;
+    return result;
+}
+
 /* Write the output to out/T9-7 and wait until it is on the disk. Called before the job is
    journalled as finished, so a finished job in jobs.log always has its output file. */
 static void save_output(const struct job *j, const char *out, size_t len) {
-    char path[64];
+    char path[64], temp[80];
     snprintf(path, sizeof path, "out/%s-%d", TEAM_NUMBER, job_num(j));
-    FILE *f = fopen(path, "wb");
-    if (f == NULL || fwrite(out, 1, len, f) != len || fflush(f) != 0 || fsync(fileno(f)) != 0)
-        fprintf(stderr, "server: could not save %s\n", path);
-    if (f != NULL) fclose(f);
+    snprintf(temp, sizeof temp, "%s.tmp", path);
+    FILE *f = fopen(temp, "wb");
+    int ok = f && fwrite(out, 1, len, f) == len && fflush(f) == 0 && fsync(fileno(f)) == 0;
+    if (f && fclose(f) != 0) ok = 0;
+    /* A crash during a late cancellation report must leave the old file intact. */
+    if (!ok || rename(temp, path) != 0 || sync_dir("out") != 0) {
+        fprintf(stderr, "server: could not save %s, stopping before final state\n", path);
+        exit(1);
+    }
 }
 
 /* ---- Scheduler ---- */
@@ -386,6 +400,9 @@ static void serve_client(int fd, const char *line) {
         } else if (strcmp(verb, "CANCEL") == 0 && finished(j)) {
             n = snprintf(head, sizeof head, "ERR %s ALREADY FINISHED\n", id);
         } else if (strcmp(verb, "CANCEL") == 0) {
+            /* There may be no report (queued job, lost worker or crash).
+               Publish empty output first. A later report replaces it as a unit. */
+            save_output(j, "", 0);
             set_state(j, "CANCELLED");              /* on the disk before anyone hears of it */
             if (j->worker >= 0) {   /* running: only its worker can kill it; the slot frees when the report comes */
                 n = snprintf(head, sizeof head, "JOB CANCEL %s-%d\n", TEAM_NUMBER, job_num(j));
@@ -398,10 +415,24 @@ static void serve_client(int fd, const char *line) {
         } else if (strcmp(verb, "FETCH") == 0) {
             char path[64];
             snprintf(path, sizeof path, "out/%s-%d", TEAM_NUMBER, job_num(j));
-            FILE *f = fopen(path, "rb");            /* no file: finished without output (cancelled while QUEUED) */
-            body = malloc(MAX_OUTPUT_LEN);
-            if (f != NULL && body != NULL) blen = fread(body, 1, MAX_OUTPUT_LEN, f);
-            if (f != NULL) fclose(f);
+            FILE *f = fopen(path, "rb");
+            /* Older logs can have a queued cancellation with no file. */
+            if (!f && (errno != ENOENT || strcmp(j->state, "CANCELLED"))) {
+                perror(path);
+                pthread_mutex_unlock(&lock);
+                return;
+            }
+            if (f) {
+                body = malloc(MAX_OUTPUT_LEN);
+                if (body) blen = fread(body, 1, MAX_OUTPUT_LEN, f);
+                int failed = !body || ferror(f);
+                fclose(f);
+                if (failed) {
+                    free(body);
+                    pthread_mutex_unlock(&lock);
+                    return;
+                }
+            }
             n = snprintf(head, sizeof head, "OK %zu\n", blen);
         }
     }
@@ -450,10 +481,20 @@ int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);           /* writing to a dead worker or client gives an error, not a kill */
 
     /* Restart: rebuild the table from jobs.log before anyone can connect. */
-    mkdir("out", 0755);                     /* job outputs; already there after a restart */
+    struct stat dir;
+    if ((mkdir("out", 0755) < 0 && errno != EEXIST) ||
+        stat("out", &dir) < 0 || !S_ISDIR(dir.st_mode)) {
+        fprintf(stderr, "server: cannot use out/ for job output\n");
+        return 1;
+    }
     journal_fd = journal_open("jobs.log");  /* also cuts off a half-written last line */
     if (journal_fd < 0) {
         perror("server: jobs.log");
+        return 1;
+    }
+    /* Save the directory entries for jobs.log and out/ before accepting jobs. */
+    if (sync_dir(".") != 0) {
+        fprintf(stderr, "server: cannot sync working directory\n");
         return 1;
     }
     int rd = journal_read_open("jobs.log");
