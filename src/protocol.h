@@ -8,6 +8,10 @@
 #include <errno.h>
 #include "util/net.h"
 
+/* Stopped jobs keep their pipe and PID, but do not consume an active slot. */
+#define MAX_K 64
+#define MAX_RESIDENT (MAX_K + 64)
+
 #define MAX_LINE_LEN   4096
 #define MAX_OUTPUT_LEN 65536 // 64 KiB minimum required by §4 
 
