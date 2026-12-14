@@ -58,7 +58,7 @@
     (where `<status_string>` is `DONE:<code>`, `KILLED:TIMEOUT`, `KILLED:SIGNAL:<sig>`, or `CANCELLED`)
   - Body:   `<output_byte_length>` raw bytes of captured stdout+stderr.
 
-## Scheduling on Team 9
+## Scheduling 
 
 New jobs enter Q0. At the end of a time slice the server lowers the job
 one level (Q0, Q1, Q2), rotates within Q2, and gives the highest eligible
