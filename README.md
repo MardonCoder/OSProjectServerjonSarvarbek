@@ -57,3 +57,53 @@
   - Header: `WORKER REPORT <job_id> <status_string> <output_byte_length>\n`
     (where `<status_string>` is `DONE:<code>`, `KILLED:TIMEOUT`, `KILLED:SIGNAL:<sig>`, or `CANCELLED`)
   - Body:   `<output_byte_length>` raw bytes of captured stdout+stderr.
+
+## Scheduling on Team 9
+
+New jobs enter Q0. At the end of a time slice the server lowers the job
+one level (Q0, Q1, Q2), rotates within Q2, and gives the highest eligible
+queue the next turn in FIFO order.
+
+| Level | Time slice |
+| --- | --- |
+| Q0 | 3250 ms |
+| Q1 | 6500 ms |
+| Q2 | 13000 ms |
+
+The first slice leaves room for a three-second job in row 6. The server
+checks every 50 ms. It uses elapsed time because the child runs on a remote
+machine. The optional client priority is stored but does not set a level.
+A waiting job gets boosted to Q0 after 15 seconds with its old FIFO ticket.
+If nobody else is waiting, the current job continues at its new level.
+
+Each job has a level and a ticket in the job table. Scanning for the lowest
+level and then the smallest ticket avoids three extra copies of each job.
+A worker can hold up to 128 children, with at most K active. When full it
+can still resume its own stopped children. A newly connected worker cannot
+resume someone else's process.
+
+| Sender | Message | Effect |
+| --- | --- | --- |
+| Server | `JOB PAUSE <id>` | Worker sends SIGSTOP to the process group. |
+| Worker | `WORKER PAUSED <id>` | waitpid observed a stop. The server frees one active slot. |
+| Server | `JOB RESUME <id>` | Worker sends SIGCONT. The original job eventually sends its normal report. |
+
+A job that exits during a pause request can report completion directly.
+The server counts that slot once. A stopped job still reports RUNNING,
+keeps its pipe and original wall-clock timeout, and can be cancelled.
+After a lost worker or server restart, unfinished work starts over in Q0.
+Upgrade the server and worker together.
+
+Run `make && bash tests/mlfq.sh`. The test checks the stopped shell with ps,
+checks its public status, fetches both halves of its output and cancels a
+second stopped job. Here are consecutive scheduling events from a K=1 run,
+with client connection lines omitted.
+
+```
+server: run T9-1 worker=0 Q0 slice=3250ms
+server: paused T9-1 worker=0 -> Q1
+server: run T9-2 worker=0 Q0 slice=3250ms
+server: job finished T9-2 DONE 0
+server: resume T9-1 worker=0 Q1 slice=6500ms
+server: job finished T9-1 DONE 0
+```
