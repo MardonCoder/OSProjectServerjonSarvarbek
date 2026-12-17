@@ -4,14 +4,19 @@
 # Run from the repository root after make:   bash tests/disconnect_test.sh
 export LC_ALL=C
 P=${PORT:-5098}
+#work in a temporary directory,so jobs.log and out/ never land in the repository
+root=$PWD
+tmp=$(mktemp -d)
+cd "$tmp" || exit 1
+for exe in server worker client; do ln -s "$root/$exe" .; done
+trap 'cd /; rm -rf "$tmp"' EXIT
 C="./client 127.0.0.1 $P"
-LOG=/tmp/disconnect_test
+LOG=$tmp/disconnect_test
 fail=0
 check() { if [ "$2" == "$3" ]; then echo "ok   $1"; else echo "FAIL $1: expected [$3] got [$2]"; fail=1; fi; }
 alive() { kill -0 "$1" 2>/dev/null && echo alive || echo gone; }
 ms_since() { echo $(( ($(date +%s%N) - $1) / 1000000 )); }
 
-rm -rf jobs.log out            # start with an empty job table
 ./server "$P" > $LOG.server 2>&1 & S=$!
 sleep 0.3
 ./worker 127.0.0.1 "$P" 1 > $LOG.w1 2>&1 & W=$!

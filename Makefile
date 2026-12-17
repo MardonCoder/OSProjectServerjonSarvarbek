@@ -14,3 +14,6 @@ client: src/client.c src/protocol.h src/util/net.h
 
 clean:
 	rm -f server worker client
+
+test:
+	bash tests/run_all.sh

@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<!--
+  source of report.pdf. edit this file,then rebuild the pdf from the repository root:
+    ubuntu:  google-chrome --headless --no-pdf-header-footer --print-to-pdf="$PWD/report.pdf" "file://$PWD/report.html"
+             (or chromium instead of google-chrome)
+    windows: "C:\Program Files\Google\Chrome\Application\chrome.exe" --headless --no-pdf-header-footer --print-to-pdf=%CD%\report.pdf %CD%\report.html
+  then check the page count: at most 4 pages (details 2 section 5).
+  places marked class="todo" must be filled before the upload.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Team 9 | Distributed job runner</title>
+<style>
+  @page {
+    size: A4;
+    margin: 16mm 16mm 16mm 16mm;
+    @top-left { content: "SOC 3010 / OPERATING SYSTEMS"; font: 7.5pt Arial, sans-serif; color: #555; }
+    @top-right { content: "INHA UNIVERSITY IN TASHKENT"; font: 7.5pt Arial, sans-serif; color: #555; }
+    @bottom-left { content: "TEAM 9 / DISTRIBUTED JOB RUNNER"; font: 7.5pt Arial, sans-serif; color: #555; }
+    @bottom-right { content: counter(page) " / " counter(pages); font: 7.5pt Arial, sans-serif; color: #555; }
+  }
+  body { font: 9.6pt/1.42 Arial, "Liberation Sans", sans-serif; color: #111; margin: 0; background: #fff; }
+  h1 { font-size: 17pt; margin: 0 0 8pt; }
+  h2 { font-size: 11.5pt; margin: 13pt 0 5pt; border-bottom: 1px solid #999; padding-bottom: 2pt; break-after: avoid; }
+  p { margin: 0 0 6pt; }
+  pre, code { font-family: "Courier New", "Liberation Mono", monospace; font-size: 8.6pt; }
+  pre { margin: 3pt 0 7pt 14pt; line-height: 1.3; white-space: pre-wrap; break-inside: avoid; }
+  table { border-collapse: collapse; margin: 2pt 0 8pt; break-inside: avoid; }
+  th, td { text-align: left; vertical-align: top; padding: 1.5pt 10pt 1.5pt 0; }
+  th { border-bottom: 1px solid #999; }
+  .proto td:first-child, .proto th:first-child { width: 46%; }
+  .todo { background: #fff2a8; border: 1px solid #c9a800; padding: 3pt 5pt; }
+  svg { display: block; margin: 2pt 0 6pt; }
+  svg text { font-family: Arial, sans-serif; }
+</style>
+</head>
+<body>
+
+<h1>Distributed job runner</h1>
+
+<h2>1. Design in one diagram</h2>
+
+<svg width="100%" viewBox="0 0 640 250" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#111"/>
+    </marker>
+  </defs>
+  <!-- machine a -->
+  <rect x="4" y="4" width="370" height="242" rx="6" fill="#f4f6fa" stroke="#555"/>
+  <text x="16" y="24" font-size="13" font-weight="bold">Machine A</text>
+  <rect x="18" y="72" width="104" height="64" rx="4" fill="#fff" stroke="#111"/>
+  <text x="70" y="98" font-size="12" font-weight="bold" text-anchor="middle">client</text>
+  <text x="70" y="115" font-size="9.5" text-anchor="middle">one request,</text>
+  <text x="70" y="128" font-size="9.5" text-anchor="middle">one answer, exit</text>
+  <rect x="200" y="40" width="160" height="196" rx="4" fill="#fff" stroke="#111"/>
+  <text x="280" y="60" font-size="12" font-weight="bold" text-anchor="middle">server</text>
+  <text x="212" y="80" font-size="9.5">thread per connection</text>
+  <text x="212" y="94" font-size="9.5">scheduler thread (50 ms)</text>
+  <rect x="210" y="104" width="140" height="34" rx="3" fill="#e8eefb" stroke="#557"/>
+  <text x="280" y="119" font-size="9.5" text-anchor="middle">job table + worker slots</text>
+  <text x="280" y="132" font-size="9" text-anchor="middle">(memory, one mutex)</text>
+  <rect x="210" y="146" width="140" height="38" rx="3" fill="#fbf3e4" stroke="#975"/>
+  <text x="280" y="161" font-size="9.5" text-anchor="middle">jobs.log</text>
+  <text x="280" y="175" font-size="9" text-anchor="middle">(file, fsync per line)</text>
+  <rect x="210" y="192" width="140" height="36" rx="3" fill="#fbf3e4" stroke="#975"/>
+  <text x="280" y="207" font-size="9.5" text-anchor="middle">out/&lt;id&gt;</text>
+  <text x="280" y="221" font-size="9" text-anchor="middle">(one file per finished job)</text>
+  <!-- client to server -->
+  <line x1="122" y1="104" x2="198" y2="104" stroke="#111" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <text x="160" y="94" font-size="9" text-anchor="middle">TCP</text>
+  <text x="160" y="120" font-size="8.5" text-anchor="middle">client connects</text>
+  <!-- machine b -->
+  <rect x="440" y="4" width="196" height="242" rx="6" fill="#f4f6fa" stroke="#555"/>
+  <text x="452" y="24" font-size="13" font-weight="bold">Machine B</text>
+  <rect x="460" y="40" width="160" height="196" rx="4" fill="#fff" stroke="#111"/>
+  <text x="540" y="60" font-size="12" font-weight="bold" text-anchor="middle">worker [K]</text>
+  <text x="472" y="80" font-size="9.5">one poll() loop</text>
+  <text x="472" y="94" font-size="9.5">output kept in memory</text>
+  <rect x="470" y="106" width="140" height="56" rx="3" fill="#eef7ee" stroke="#575"/>
+  <text x="540" y="122" font-size="9.5" text-anchor="middle">up to K active children</text>
+  <text x="540" y="136" font-size="9" text-anchor="middle">/bin/sh -c cmd, each in</text>
+  <text x="540" y="149" font-size="9" text-anchor="middle">its own process group</text>
+  <rect x="470" y="172" width="140" height="52" rx="3" fill="#eef7ee" stroke="#575"/>
+  <text x="540" y="189" font-size="9.5" text-anchor="middle">one pipe per child</text>
+  <text x="540" y="203" font-size="9" text-anchor="middle">stdout + stderr,</text>
+  <text x="540" y="216" font-size="9" text-anchor="middle">first 64 KiB kept</text>
+  <!-- worker to server -->
+  <line x1="458" y1="76" x2="362" y2="76" stroke="#111" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <text x="410" y="68" font-size="9" text-anchor="middle">TCP</text>
+  <text x="410" y="90" font-size="8.5" text-anchor="middle">worker connects,</text>
+  <text x="410" y="101" font-size="8.5" text-anchor="middle">stays open</text>
+</svg>
+
+<p>Each arrow points from the side that opens the TCP connection. The client opens a new
+connection for every request, sends one line, reads one answer and exits. The worker opens one
+connection when it starts, sends <code>WORKER HELLO K</code> and keeps it open: the server sends
+<code>JOB RUN</code>, <code>JOB PAUSE</code>, <code>JOB RESUME</code> and <code>JOB CANCEL</code> back
+over that same connection, and the worker answers on it. So the server never connects to anybody,
+and needs no list of workers. The job table lives in the server's memory on machine A;
+<code>jobs.log</code> and <code>out/&lt;id&gt;</code> are files in the server's working directory on
+machine A. The worker keeps nothing on disk.</p>
+
+<p>The server uses one thread per connection. A mutex protects the job table, the worker slots and
+the order of journal writes. A scheduler thread checks the queues every 50 ms.</p>
+
+<p>The worker polls the TCP socket and output pipes. Each child runs <code>/bin/sh -c</code> in its
+own process group. The worker redirects both output streams to one pipe, keeps the first 65,536
+bytes and drains the rest. It uses <code>waitpid</code> to collect children and records why it sent
+a kill signal.</p>
+
+<h2>2. The protocol</h2>
+
+<p>Each header ends with LF. The command occupies the rest of its line. The receiver reads until LF
+and discards a partial frame on disconnect. The worker connection stays open between jobs.</p>
+
+<table class="proto">
+  <tr><th>Client to server</th><th>Server reply</th></tr>
+  <tr><td><code>CLIENT SUBMIT seconds priority cmd</code></td><td><code>ID id</code></td></tr>
+  <tr><td><code>CLIENT STATUS id</code></td><td><code>STATE id state</code></td></tr>
+  <tr><td><code>CLIENT CANCEL id</code></td><td><code>OK id CANCELLED</code></td></tr>
+  <tr><td><code>CLIENT FETCH id</code></td><td><code>OK n</code> followed by n raw bytes</td></tr>
+  <tr><td>Errors</td><td><code>ERR id UNKNOWN</code><br><code>ERR id ALREADY FINISHED</code> (cancel)<br><code>ERR id NOT FINISHED</code> (fetch)</td></tr>
+</table>
+
+<table class="proto">
+  <tr><th>Worker to server</th><th>Server action</th></tr>
+  <tr><td><code>WORKER HELLO K</code></td><td>Register K slots and dispatch</td></tr>
+  <tr><td><code>WORKER PAUSED id</code></td><td>Release slot and dispatch</td></tr>
+  <tr><td><code>WORKER REPORT id status n</code> + n bytes</td><td>Save output and dispatch</td></tr>
+  <tr><th>Server to worker</th><th>Worker response</th></tr>
+  <tr><td><code>JOB RUN id seconds cmd</code></td><td>Start child, later send REPORT</td></tr>
+  <tr><td><code>JOB PAUSE id</code></td><td>Stop group, send PAUSED or REPORT</td></tr>
+  <tr><td><code>JOB RESUME id</code></td><td>Continue group, later send REPORT</td></tr>
+  <tr><td><code>JOB CANCEL id</code></td><td>Kill group and send REPORT</td></tr>
+</table>
+
+<p>Report status is <code>DONE:code</code>, <code>KILLED:TIMEOUT</code>, <code>KILLED:SIGNAL:number</code>
+or <code>CANCELLED</code>. Public status uses spaces and also allows <code>QUEUED</code> and
+<code>RUNNING</code>. FETCH and REPORT end exactly after the announced byte count, including any
+embedded zero bytes.</p>
+
+<h2>3. The policy and a trace that proves it</h2>
+
+<p>New jobs enter Q0 and the server chooses the oldest eligible ticket at the highest level, with
+time slices of 3.25, 6.5 and 13 seconds in Q0, Q1 and Q2 respectively. At expiry a job drops one
+level or rotates in Q2, keeping the same worker while stopped, and 15 seconds of waiting boosts it
+back to Q0 with its old ticket.</p>
+
+<p>The trace below is the server's own log from a run of <code>bash tests/mlfq.sh</code>; the script
+prints that log (its <code>events</code> file) when it finishes, so running it again shows the same
+sequence. A single slot (K=1) served a six-second command that printed <code>first</code> and
+<code>last</code> around a sleep. A shorter command arrived while it ran. Client connection lines are
+left out.</p>
+
+<pre>server: run T9-1 worker=0 Q0 slice=3250ms
+server: paused T9-1 worker=0 -> Q1
+server: run T9-2 worker=0 Q0 slice=3250ms
+server: job finished T9-2 DONE 0
+server: resume T9-1 worker=0 Q1 slice=6500ms
+server: job finished T9-1 DONE 0</pre>
+
+<p>The worker confirmed the stop before the server reused its slot. The test observed a stopped
+shell with <code>ps</code> while status still returned RUNNING. Fetch returned
+<code>firstlast</code> and <code>jobs.log</code> contained just one RUNNING entry for T9-1. A separate
+K=2 run reached Q2 and a stopped job timed out because deadlines use elapsed time.</p>
+
+<h2>4. Part 2: the journal</h2>
+
+<pre>SUBMIT T9-1 10 0 echo a
+STATE T9-1 RUNNING
+STATE T9-1 DONE 0</pre>
+
+<p>A submit line holds the ID, timeout, priority and shell command. Under the table mutex, record
+calls <code>journal_append</code>, which writes one line and calls <code>fsync</code>. Only then does
+apply update memory. The client receives its ID after this step. A failed append stops the
+server.</p>
+
+<p>The server flushes and fsyncs a temporary output file, renames it to <code>out/&lt;id&gt;</code>
+and syncs <code>out/</code> before recording completion. Cancel first publishes an empty file and
+records CANCELLED. A later report replaces that file as a unit without changing the job's final
+state.</p>
+
+<p>At startup, <code>journal_open</code> trims a torn final line. The server syncs its working
+directory, then reads complete records with <code>journal_next</code>. apply skips malformed records
+and preserves final states. Finished jobs keep their output. Queued jobs wait. Interrupted RUNNING
+jobs get a new QUEUED record before connections are accepted. The next ID follows the last accepted
+submission.</p>
+
+<p>This allows repeated execution. For example, <code>echo paid &gt;&gt; ledger</code> can append
+twice if the first attempt writes the entry and the server dies before recording completion. A job
+with side effects needs its own way to detect a repeated operation.</p>
+
+<h2>5. One real failure</h2>
+
+<p>A forced output error exposed a problem in the original server. With a directory at
+<code>out/T9-2</code>, a worker completed <code>echo lost</code>. The server printed both of these
+lines in the same run.</p>
+
+<pre>server: could not save out/T9-2
+server: job finished T9-2 DONE 0</pre>
+
+<p>The journal also contained <code>STATE T9-2 DONE 0</code>. The original save_output printed an
+error and returned. The report handler then marked the job complete even though the result was
+unavailable. A restart would preserve that incorrect result.</p>
+
+<p>The new recovery test forces the same failure on T9-3. The server stops before it can record
+completion. After the test removes the directory and restarts the server and worker, the log shows
+the retry.</p>
+
+<pre>server: could not save out/T9-3, stopping before final state
+server: jobs.log replayed, 3 job(s), 1 back to QUEUED
+server: job finished T9-3 DONE 0</pre>
+
+<p>The test fetched retry after recovery, compared binary output, checked cancellation and rejected
+torn, oversized and malformed records. It also forced a temporary-file write failure. Row 13 killed
+the server during sleep 4, recovered all three jobs, and received T9-4 for the next submission.</p>
+
+<p><b>Test results.</b> <code>make test</code> runs <code>tests/run_all.sh</code>: it builds, runs the
+six test scripts one after another over TCP on 127.0.0.1, and checks that no process,
+<code>jobs.log</code> or <code>out/</code> is left behind. Output on Ubuntu 24.04, with the
+descriptor line that <code>tests/contract.sh</code> prints for row 11 (100 <code>echo hi</code> jobs):</p>
+<pre>PASS make
+PASS contract.sh
+PASS restart_test.sh
+PASS recovery.sh
+PASS mlfq.sh
+PASS worker_test.sh
+PASS disconnect_test.sh
+summary: 6 of 6 scripts passed, 0 failure(s)
+Row 11 descriptors (server worker) 6 4 -> 6 4</pre>
+
+<p><b>Two machines.</b> Server and client on machine A, worker on machine B, as in
+<code>tests/two_machines.md</code>.</p>
+<pre class="todo">TO FILL after the two-machine run: the inet lines of A and B, the client commands and
+their output (fetch shows B's host name), the server lines (worker connected, jobs.log
+replayed ...) and the worker lines (connected, lost the server connection)</pre>
+
+<h2>6. Who owns what</h2>
+
+<table>
+  <tr><th>Student ID</th><th>Owner</th><th>Component</th></tr>
+  <tr><td>U2410084</td><td>Gaybdjanova Alina</td><td>Durability and recovery (Team lead)</td></tr>
+  <tr><td>U2410113</td><td>Kolesnikov Ilya</td><td>Scheduler and policy</td></tr>
+  <tr><td>U2410080</td><td>Fayzullaev Mardon</td><td>Protocol and client</td></tr>
+  <tr><td>U2410093</td><td>Irgasheva Laylo</td><td>Operations, report and tests</td></tr>
+  <tr><td>U2410100</td><td>Jabbarov Iskander</td><td>Worker and limits</td></tr>
+</table>
+
+</body>
+</html>
