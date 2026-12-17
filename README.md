@@ -122,16 +122,56 @@ Requeued jobs go to the end of Q0. Job IDs continue from the last submission.
 A crash can cause a command to execute again, so commands with side effects
 need their own protection against repeated execution.
 
-Run the checks from the repository root with the test ports free.
+See `report.pdf` for the design, scheduling trace, recovery evidence and
+component owners. Its source is `report.html` (how to rebuild it is at the top of that file).
+
+## Build and test
+
+Build on Ubuntu 22.04 or 24.04 with only `build-essential` installed:
 
 ```sh
-make
-bash tests/contract.sh
-bash tests/mlfq.sh
-bash tests/recovery.sh
-bash tests/restart_test.sh
+make          # builds server, worker and client in the repository root
+make clean    # removes them
 ```
 
-The recovery and restart tests use temporary working directories. Keep
-`jobs.log`, `out/` and the compiled programs out of Git. See `report.pdf`
-for the design, scheduling trace, recovery evidence and component owners.
+Run every check with one command from the repository root:
+
+```sh
+make test     # the same as: bash tests/run_all.sh
+```
+
+`tests/run_all.sh` runs `make`, then the six scripts below one after another.
+Before each script it waits until that script's port is free. It prints
+`PASS <script>` or `FAIL <script>` (with the last 20 lines of output), checks
+that no server, worker or sleep process and no `jobs.log` or `out/` is left
+behind, and exits with 0 only if everything passed.
+
+| Script | What it checks | Port |
+| --- | --- | --- |
+| `tests/contract.sh` | Details 1 §5.4, rows 1–12 | 5000 |
+| `tests/restart_test.sh` | Details 2 row 13: kill -9 on the server, restart, nothing lost | 5000 |
+| `tests/recovery.sh` | damaged journal records and failed output saves are recovered | 5273 |
+| `tests/mlfq.sh` | MLFQ pause, resume and cancel; prints the trace used in the report | 5271 |
+| `tests/worker_test.sh` | the worker alone, with `nc` playing the server | 5099 |
+| `tests/disconnect_test.sh` | worker SIGTERM and kill -9, requeue, server restart | 5098 |
+
+The scripts need `nc` and `pgrep`, which every Ubuntu has. Each script works in
+its own temporary directory, so `jobs.log`, `out/` and the compiled programs
+never reach Git.
+
+## Two machines
+
+The server and the worker run on two different machines: two laptops on the
+same network, or two virtual machines with bridged networking. Never use
+127.0.0.1 between them.
+
+1. On each machine run `ip a`. Ignore `lo`. The `inet` line of the other
+   interface gives the address: `inet 192.168.1.23/24` means `192.168.1.23`.
+2. Machine A (server): `./server 5000`
+3. Machine B (worker), with A's address: `./worker 192.168.1.23 5000 1`
+4. Machine A (client): `./client 192.168.1.23 5000 submit "hostname" 10`, then
+   `./client 192.168.1.23 5000 status <id>` and `./client 192.168.1.23 5000 fetch <id>`.
+   The fetched output is machine B's host name, so the job really ran on B.
+
+`tests/two_machines.md` has the full walkthrough, the kill -9 demo and the
+list of output to save for the report.

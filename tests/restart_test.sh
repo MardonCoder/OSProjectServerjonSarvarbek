@@ -19,12 +19,14 @@ LOG=restart_test
 fail=0
 check() { if [ "$2" == "$3" ]; then echo "ok   $1"; else echo "FAIL $1: expected [$3] got [$2]"; fail=1; fi; }
 
-
+#row 13,delete jobs.log; start server and worker k=1
+rm -f jobs.log
 ./server "$P" > $LOG.server1 2>&1 & S=$!
 sleep 0.3
 ./worker 127.0.0.1 "$P" 1 > $LOG.worker1 2>&1 & W=$!
 sleep 0.3
 
+#row 13,a; 2 s later b and c; 1 s later the crash
 A=$($C submit "echo a" 10); sleep 2
 B=$($C submit "sleep 4" 20)
 CC=$($C submit "echo c" 10)
@@ -36,6 +38,7 @@ kill -9 "$S"
 kill -TERM "$W" 2>/dev/null || true
 wait $S $W 2>/dev/null || true
 unset S W
+#row 13,once both have exited: server first,then worker; 12 s later the checks
 ./server "$P" > $LOG.server2 2>&1 & S=$!
 sleep 0.3
 ./worker 127.0.0.1 "$P" 1 > $LOG.worker2 2>&1 & W=$!
@@ -44,6 +47,7 @@ sleep 12
 check "row 13 status"        "$($C status "$A") | $($C status "$B") | $($C status "$CC")" "$A DONE 0 | $B DONE 0 | $CC DONE 0"
 check "row 13 fetch"         "$($C fetch "$A") | $($C fetch "$CC")" "a | c"
 D=$($C submit "echo d" 10)
+check "row 13 d is new"      "$(echo "$A $B $CC" | grep -cw -- "$D" || true)" "0"
 check "row 13 ids continue"  "$D" "T9-4"
 check "replay line"          "$(sed -n 2p $LOG.server2)" "server: jobs.log replayed, 3 job(s), 1 back to QUEUED"
 check "B ran twice"          "$(grep -c "^STATE $B RUNNING" jobs.log)" "2"
