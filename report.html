@@ -231,11 +231,35 @@ PASS disconnect_test.sh
 summary: 6 of 6 scripts passed, 0 failure(s)
 Row 11 descriptors (server worker) 6 4 -> 6 4</pre>
 
-<p><b>Two machines.</b> Server and client on machine A, worker on machine B, as in
-<code>tests/two_machines.md</code>.</p>
-<pre class="todo">TO FILL after the two-machine run: the inet lines of A and B, the client commands and
-their output (fetch shows B's host name), the server lines (worker connected, jobs.log
-replayed ...) and the worker lines (connected, lost the server connection)</pre>
+<p><b>Two machines.</b> On 18 December 2026 we followed <code>tests/two_machines.md</code> with two
+Ubuntu 24.04 virtual machines on one laptop (Hyper-V). Machine A (<code>t9a</code>) ran the server and
+the client, machine B (<code>t9b</code>) ran the worker. Lines from that run (<code>lo</code> lines left out):</p>
+<pre>A$ ip a | grep 'inet '
+    inet 10.97.0.121/24 metric 100 brd 10.97.0.255 scope global dynamic eth0
+B$ ip a | grep 'inet '
+    inet 10.97.0.253/24 metric 100 brd 10.97.0.255 scope global dynamic eth0
+B$ ./worker 10.97.0.121 5000 1
+worker: connected to 10.97.0.121:5000, K=1
+A$ ./client 10.97.0.121 5000 submit "hostname" 10
+T9-1
+A$ ./client 10.97.0.121 5000 fetch T9-1
+t9b
+A$ ./client 10.97.0.121 5000 submit "sleep 20; echo survived" 60
+T9-2
+A$ ./client 10.97.0.121 5000 status T9-2
+T9-2 RUNNING
+A$ pkill -9 -x server
+B: worker: lost the server connection
+B: worker: T9-2 finished KILLED:SIGNAL:9 (0 bytes of output)
+A$ ./server 5000
+server: jobs.log replayed, 2 job(s), 1 back to QUEUED
+server: job finished T9-2 DONE 0
+A$ ./client 10.97.0.121 5000 fetch T9-2
+survived
+A$ ./client 10.97.0.121 5000 submit "echo d" 10
+T9-3</pre>
+<p>The fetch of T9-1 printed machine B's host name, so the job ran on B. After the restart T9-1
+kept its result and T9-2 ran again from the start.</p>
 
 <h2>6. Who owns what</h2>
 
