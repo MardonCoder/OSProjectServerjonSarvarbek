@@ -8,7 +8,7 @@ cd "$(dirname "$0")/.." || exit 1
 scripts="contract.sh:5000 restart_test.sh:5000 recovery.sh:5273 mlfq.sh:5271 worker_test.sh:5099 disconnect_test.sh:5098"
 #our processes only: the three programs and the sleep jobs the tests submit
 #(a plain "server|worker|sleep" also matches system processes,e.g. kworker kernel threads)
-ours='^(\./|/[^ ]*/)?(server|worker|client) |^sleep [0-9.]+$'
+ours='^(\./|/[^ ]*/)?(server [0-9]+$|worker [^ ]+ [0-9]+( [0-9]+)?$|client [^ ]+ [0-9]+ (submit|status|cancel|fetch)( |$))|^sleep [0-9.]+$'
 pass=0
 fail=0
 git_before=$(git status --porcelain 2>/dev/null)
